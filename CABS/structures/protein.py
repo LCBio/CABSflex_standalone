@@ -74,39 +74,16 @@ class Protein(Atoms):
                 )
             predictor = None
             if ":" not in source:
-                if self.NSP3_MODEL_PATH:
-                    try:
-                        from CABS.prediction.secstrpredictor import SecStrPredictor
-
-                        predictor = SecStrPredictor(self.NSP3_MODEL_PATH)
-                    except ImportError as e:
-                        logger.warning(
-                            module_name=_name,
-                            msg=f"NetSurfP-3.0 library or its dependencies are missing: {e!s}",
-                        )
-                    except Exception as e:
-                        logger.warning(
-                            module_name=_name,
-                            msg=f"Cannot load NetSurfP-3.0 model: {e!s}",
-                        )
-                else:
-                    logger.warning(
-                        module_name=_name, msg="NSP3 model path not provided."
-                    )
-
-                if not predictor:
-                    logger.warning(
-                        module_name=_name,
-                        msg="Secondary structure prediction will not be performed.",
-                    )
+                from CABS.prediction.secstrpredictor import SecStrPredictor
+                predictor = SecStrPredictor(self.NSP3_MODEL_PATH)
 
             if predictor:
                 logger.info(
                     module_name=_name,
-                    msg="Running secondary structure prediction for the peptide using NetSurfP-3.0.",
+                    msg="Running secondary structure prediction for the peptide.",
                 )
                 try:
-                    sec_str = predictor.predict_q3(sequence_to_predict=source)
+                    sec_str = predictor.predict(source)
                     ss = dict(
                         (a.resid_id(), sec_str[i]) for i, a in enumerate(self.atoms)
                     )
@@ -129,9 +106,14 @@ class Protein(Atoms):
 
         else:
             try:
-                self.atoms = randinit.RandomInitialStructure(source).pdb
+                init = randinit.RandomInitialStructure(source)
+                self.atoms = init.pdb
                 CABS_SS = "CHTE"
                 ss = dict((a.resid_id(), CABS_SS[int(a.occ) - 1]) for a in self.atoms)
+                if not init.has_ss:
+                    from CABS.prediction.secstrpredictor import SecStrPredictor
+                    sec_str = SecStrPredictor(self.NSP3_MODEL_PATH).predict(init.seq)
+                    ss = dict((a.resid_id(), sec_str[i]) for i, a in enumerate(self.atoms))
 
             except Exception as e:
                 logger.debug(module_name=_name, msg=f"RandomInitialStructure failed or bypassed. Loading via Pdb class. Error: {e}")
@@ -640,14 +622,14 @@ class Peptide(Atoms):
             atoms = pdb.atoms.models()[0]
             atoms.update_sec(ss)
         except Pdb.InvalidPdbInput:
-            if ":" not in source and (predict_peptide_structure or Protein.NSP3_MODEL_PATH):
+            if ":" not in source:
                 # Try prediction for sequence without SS
                 try:
                     from CABS.prediction.secstrpredictor import SecStrPredictor
                     # If model path is not set, SecStrPredictor will use propensity fallback
                     predictor = SecStrPredictor(Protein.NSP3_MODEL_PATH)
                     logger.info(_name, f"Predicting SS for peptide sequence: {source}")
-                    sec_str = predictor.predict_q3(source)
+                    sec_str = predictor.predict(source)
                     atoms = Atoms(f"{source}:{sec_str}")
                 except Exception as e:
                     logger.warning(_name, f"Peptide SS prediction failed: {e}. Defaulting to Coil.")

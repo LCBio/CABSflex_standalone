@@ -33,6 +33,9 @@ class RandomInitialStructure(Atoms):
 
         source = source.replace(" ", "").replace("\n", "").upper()
 
+        self.has_ss = ":" in source
+        self.seq = source.split(":")[0]
+
         super().__init__(source)
         self.change_chid("X", "A")
 

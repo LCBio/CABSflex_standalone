@@ -680,7 +680,7 @@
         },
         "nsp3-model-path": {
             "metavar": "PATH",
-            "help": "Path to the NetSurfP-3.0 model weights. Providing this path allows CABS-flex to predict the secondary structure of peptides when it is not included in the input. Ensure that NetSurfP-3.0 is installed and provide the path to its model weights file here. If NetSurfP-3.0 is not installed or the path is not provided, peptides will default to a secondary structure consisting only of coil (C)."
+            "help": "Path to the NetSurfP-3.0 model weights. Providing this path allows CABS to predict the secondary structure of peptides when it is not included in the input. Ensure that NetSurfP-3.0 is installed and provide the path to its model weights file here. If NetSurfP-3.0 is not installed it uses the fallback methods."
         },
         "pairmod": {
             "metavar": "FILENAME",
