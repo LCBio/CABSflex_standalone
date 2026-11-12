@@ -905,6 +905,29 @@ class CABSTask(metaclass=ABCMeta):
             self.initial_complex.old_ids, pedantic=False
         )
         self.initial_complex.update_ids(self.initial_complex.old_ids, pedantic=False)
+
+        if self.load_cabs_files and self.peptides:
+            # --load-cabs-files + --peptide: initial_complex's peptide is a
+            # throwaway stand-in (random, built only to pass setup), not the
+            # real one in this trajectory -- re-derive chain IDs from it.
+            real_chains = list(self.trajectory.template.list_chains().keys())
+            receptor_chains = (
+                set(str(self.input_protein).split(":")[1])
+                if ":" in str(self.input_protein)
+                else set()
+            )
+            real_peptide_chains = [c for c in real_chains if c not in receptor_chains]
+            if real_peptide_chains and real_peptide_chains != self.initial_complex.peptide_chains:
+                logger.warning(
+                    module_name=_name,
+                    msg=f"--load-cabs-files + --peptide: correcting peptide chain to "
+                    f"{real_peptide_chains} (was {self.initial_complex.peptide_chains}).",
+                )
+                self.initial_complex.peptide_chains = real_peptide_chains
+                self.initial_complex.protein_chains = [
+                    c for c in real_chains if c not in real_peptide_chains
+                ]
+
         logger.info(module_name=_name, msg="Trajectories loaded successfully")
         return self.trajectory
 

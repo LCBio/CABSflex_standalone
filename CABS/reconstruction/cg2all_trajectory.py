@@ -12,6 +12,28 @@ from CABS.reconstruction.cg2all import _read_calpha_atoms, _write_calpha_sc_segm
 from CABS.reconstruction.ca2all import patch_cyclization_peptide_only
 
 
+def _real_chains_in_pdb(pdb_path, exclude):
+    """Chain letters actually present in a PDB file's first model, minus
+    `exclude`. Used to find the real peptide chain directly from a
+    structure, rather than trusting a chain-ID mapping that can point
+    elsewhere (see reconstruct_job_outputs)."""
+    chains = []
+    seen = set()
+    try:
+        with open(pdb_path) as f:
+            for line in f:
+                if line.startswith("ENDMDL"):
+                    break
+                if line.startswith(("ATOM", "HETATM")):
+                    ch = line[21]
+                    if ch not in seen:
+                        seen.add(ch)
+                        chains.append(ch)
+    except OSError:
+        return []
+    return [c for c in chains if c not in exclude]
+
+
 def _patch_one_frame(args):
     """Per-process worker: patch (+ optionally minimize) one frame.
     Runs in its own OS process, not a thread -- ca2all()'s MODELLER call does
@@ -434,6 +456,75 @@ def reconstruct_job_outputs(job, output_folder: str) -> None:
             (job.initial_complex.map_user_residue(b1), job.initial_complex.map_user_residue(b2))
             for b1, b2 in job.disulfide_bonds
         ]
+
+    if mapped_cyclization or mapped_disulfides:
+        topology_for_check = os.path.join(output_folder, "model_0.pdb")
+        if not os.path.exists(topology_for_check):
+            topology_for_check = os.path.join(output_folder, "start.pdb")
+        receptor_chains = set(str(job.input_protein).split(":")[1]) if ":" in str(job.input_protein) else set()
+        # In structure order, so index 0 is PEP1's real chain, index 1 is
+        # PEP2's, etc. -- matches the order job.save_models()'s own
+        # peptide_chains.append() builds (one real docking run can place
+        # more than one peptide, so a single blanket chain substitution
+        # would be wrong whenever there's more than one).
+        real_peptide_chains = _real_chains_in_pdb(topology_for_check, exclude=receptor_chains)
+
+        def _pep_index(user_chain):
+            # user_chain like "PEP1", "PEP2" -- 0-based index, or None if it
+            # isn't a PEPn-style label at all (e.g. already a plain chain id).
+            if user_chain.startswith("PEP"):
+                try:
+                    return int(user_chain[3:]) - 1
+                except ValueError:
+                    return None
+            return None
+
+        def _real_chain_for(user_chain, mapped_ch):
+            # job.initial_complex.map_user_chain() resolves PEP1/PEP2 via
+            # self.peptides[idx][0].chid -- the chain of whatever peptide is
+            # currently held by initial_complex. With --load-cabs-files AND
+            # --peptide together, initial_complex is a throwaway freshly-built
+            # complex (a new, randomly-placed synthetic peptide, built only to
+            # satisfy setup validation) -- its chain letter has no relation to
+            # the real loaded trajectory's own chain, so the mapping above can
+            # point at a chain that doesn't exist in the structure being
+            # reconstructed. Correct it from the real file, matched by the
+            # PEPn index rather than assumed to be the only peptide present.
+            idx = _pep_index(user_chain)
+            if idx is not None and 0 <= idx < len(real_peptide_chains):
+                real_ch = real_peptide_chains[idx]
+                if real_ch != mapped_ch:
+                    return real_ch, True
+            return mapped_ch, False
+
+        changed = False
+        if mapped_cyclization:
+            fixed = []
+            for user_chain, mapped in zip(job.cyclization, mapped_cyclization):
+                real_ch, did_change = _real_chain_for(user_chain, mapped[:1])
+                changed = changed or did_change
+                fixed.append(real_ch + mapped[1:])
+            mapped_cyclization = fixed
+        if mapped_disulfides:
+            def _fix_residue(mapped_b, orig_b):
+                num, ch = mapped_b.split(":", 1)
+                _, orig_ch = orig_b.split(":", 1)
+                real_ch, did_change = _real_chain_for(orig_ch, ch)
+                return f"{num}:{real_ch}", did_change
+
+            fixed_d = []
+            for (b1, b2), (orig1, orig2) in zip(mapped_disulfides, job.disulfide_bonds):
+                f1, c1 = _fix_residue(b1, orig1)
+                f2, c2 = _fix_residue(b2, orig2)
+                changed = changed or c1 or c2
+                fixed_d.append((f1, f2))
+            mapped_disulfides = fixed_d
+        if changed:
+            logger.warning(
+                module_name="CG2ALL",
+                msg="Cyclization/disulfide chain mapping didn't match the structure's real "
+                f"peptide chain(s) {real_peptide_chains} -- corrected per-peptide.",
+            )
 
     # 1. Parallel Cluster Reconstruction (Mode C or A)
     # Map internal CABS representation names to cg2all ones
