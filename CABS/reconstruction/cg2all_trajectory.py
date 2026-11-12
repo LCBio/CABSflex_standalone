@@ -12,7 +12,49 @@ from CABS.reconstruction.cg2all import _read_calpha_atoms, _write_calpha_sc_segm
 from CABS.reconstruction.ca2all import patch_cyclization_peptide_only
 
 
-def _patch_cyclization_multimodel(pdb_path, cyclization, disulfide_bonds, work_dir, minimize_flag=True):
+def _patch_one_frame(args):
+    """Per-process worker: patch (+ optionally minimize) one frame.
+    Runs in its own OS process, not a thread -- ca2all()'s MODELLER call does
+    a process-wide os.chdir() and a global sys.stdout swap, so concurrent
+    threads would race on both."""
+    i, frame_lines, cyclization, disulfide_bonds, work_dir, minimize_flag = args
+    frame_tmp = os.path.join(work_dir, f".patch_frame_{i}.pdb")
+    patched_tmp = os.path.join(work_dir, f".patch_frame_{i}_out.pdb")
+    error = None
+    patched_body = None
+    try:
+        with open(frame_tmp, "w") as f:
+            f.writelines(
+                l for l in frame_lines if l.startswith(("ATOM", "HETATM", "TER"))
+            )
+            f.write("END\n")
+        patch_cyclization_peptide_only(
+            frame_tmp,
+            patched_tmp,
+            cyclization=cyclization,
+            disulfide_bonds=disulfide_bonds,
+            work_dir=work_dir,
+            out_mdl=os.path.join(work_dir, "output_data", f"modeller_traj_frame_{i}.txt"),
+        )
+        if minimize_flag:
+            minimize_bonded_pdb(
+                Path(patched_tmp),
+                cyclized_chains=[c[:1] for c in cyclization] if cyclization else None,
+            )
+        with open(patched_tmp) as f:
+            patched_body = [l for l in f if l.startswith(("ATOM", "HETATM", "TER"))]
+    except Exception as e:
+        error = str(e)
+    finally:
+        for p in (frame_tmp, patched_tmp):
+            if os.path.exists(p):
+                os.remove(p)
+    if patched_body is None:
+        patched_body = [l for l in frame_lines if l.startswith(("ATOM", "HETATM", "TER"))]
+    return i, patched_body, error
+
+
+def _patch_cyclization_multimodel(pdb_path, cyclization, disulfide_bonds, work_dir, minimize_flag=True, n_workers=1):
     """Apply patch_cyclization_peptide_only to every MODEL of a multi-model
     all-atom trajectory PDB, in place. One MODELLER call per frame (peptide
     only, no MD annealing -- see patch_cyclization_peptide_only's own
@@ -29,7 +71,11 @@ def _patch_cyclization_multimodel(pdb_path, cyclization, disulfide_bonds, work_d
     minimize_bonded_pdb adds the missing OXT where it's a real terminus,
     strips it and adds the explicit ring-closing bond where cyclized, and
     forces the correct residue template there -- same fix the medoid path
-    already relies on."""
+    already relies on.
+
+    n_workers > 1 parallelizes this per-frame loop across that many
+    processes -- the same count --aa-rebuild-workers already sets for the
+    external cg2all subprocess."""
     with open(pdb_path) as f:
         lines = f.readlines()
 
@@ -51,41 +97,33 @@ def _patch_cyclization_multimodel(pdb_path, cyclization, disulfide_bonds, work_d
     # it must NOT replace the already-correctly-split `frames` list.
 
     n_frames = len(frames)
+    tasks = [
+        (i, frame_lines, cyclization, disulfide_bonds, work_dir, minimize_flag)
+        for i, frame_lines in enumerate(frames)
+    ]
+    results = [None] * n_frames
+
+    if n_workers and n_workers > 1 and n_frames > 1:
+        with ProcessPoolExecutor(max_workers=min(n_workers, n_frames)) as executor:
+            for i, patched_body, error in executor.map(_patch_one_frame, tasks):
+                if error:
+                    logger.warning(
+                        module_name="CG2ALL",
+                        msg=f"Cyclization patch failed for trajectory frame {i}: {error}. Keeping unpatched frame.",
+                    )
+                results[i] = patched_body
+    else:
+        for task in tasks:
+            i, patched_body, error = _patch_one_frame(task)
+            if error:
+                logger.warning(
+                    module_name="CG2ALL",
+                    msg=f"Cyclization patch failed for trajectory frame {i}: {error}. Keeping unpatched frame.",
+                )
+            results[i] = patched_body
+
     patched_frames = []
-    for i, frame_lines in enumerate(frames):
-        frame_tmp = os.path.join(work_dir, f".patch_frame_{i}.pdb")
-        patched_tmp = os.path.join(work_dir, f".patch_frame_{i}_out.pdb")
-        try:
-            with open(frame_tmp, "w") as f:
-                f.writelines(
-                    l for l in frame_lines if l.startswith(("ATOM", "HETATM", "TER"))
-                )
-                f.write("END\n")
-            patch_cyclization_peptide_only(
-                frame_tmp,
-                patched_tmp,
-                cyclization=cyclization,
-                disulfide_bonds=disulfide_bonds,
-                work_dir=work_dir,
-                out_mdl=os.path.join(work_dir, "output_data", f"modeller_traj_frame_{i}.txt"),
-            )
-            if minimize_flag:
-                minimize_bonded_pdb(
-                    Path(patched_tmp),
-                    cyclized_chains=[c[:1] for c in cyclization] if cyclization else None,
-                )
-            with open(patched_tmp) as f:
-                patched_body = [l for l in f if l.startswith(("ATOM", "HETATM", "TER"))]
-        except Exception as e:
-            logger.warning(
-                module_name="CG2ALL",
-                msg=f"Cyclization patch failed for trajectory frame {i}: {e}. Keeping unpatched frame.",
-            )
-            patched_body = [l for l in frame_lines if l.startswith(("ATOM", "HETATM", "TER"))]
-        finally:
-            for p in (frame_tmp, patched_tmp):
-                if os.path.exists(p):
-                    os.remove(p)
+    for i, patched_body in enumerate(results):
         if n_frames > 1:
             patched_frames.append([f"MODEL     {i + 1:4d}\n"] + patched_body + ["ENDMDL\n"])
         else:
@@ -266,7 +304,7 @@ def reconstruct_trajectory(
                 )
                 _patch_cyclization_multimodel(
                     output_pdb, cyclization, disulfide_bonds, os.path.dirname(output_pdb) or ".",
-                    minimize_flag=minimize_flag,
+                    minimize_flag=minimize_flag, n_workers=n_proc,
                 )
 
             if minimize_flag and output_pdb and os.path.exists(output_pdb):
