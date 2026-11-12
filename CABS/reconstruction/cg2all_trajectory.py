@@ -6,9 +6,94 @@ import mdtraj as md
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from CABS.io import logger
-from CABS.reconstruction.cg2all import convert_cg_to_all, sync_residues_with_template, sync_residues, minimize_pdb_energy, _strip_hydrogens
+from CABS.reconstruction.cg2all import convert_cg_to_all, sync_residues_with_template, sync_residues, minimize_pdb_energy, minimize_bonded_pdb, _strip_hydrogens
 from CABS.utils.utils import CG2ALL_REPRESENTATIONS
 from CABS.reconstruction.cg2all import _read_calpha_atoms, _write_calpha_sc_segment, _format_cg_pdb_line
+from CABS.reconstruction.ca2all import patch_cyclization_peptide_only
+
+
+def _patch_cyclization_multimodel(pdb_path, cyclization, disulfide_bonds, work_dir, minimize_flag=True):
+    """Apply patch_cyclization_peptide_only to every MODEL of a multi-model
+    all-atom trajectory PDB, in place. One MODELLER call per frame (peptide
+    only, no MD annealing -- see patch_cyclization_peptide_only's own
+    docstring for why), same patch the medoid path applies, just run across
+    every sampled frame instead of only the top-10.
+
+    Each patched frame is then minimized with minimize_bonded_pdb (not the
+    generic minimize_pdb_energy) -- the cyclization/disulfide bond this patch
+    just introduced isn't a standard AMBER residue template (no OXT at the
+    cyclized C-terminus, no inter-residue bond for the ring closure in the
+    topology OpenMM infers from sequential adjacency), so the generic
+    minimizer's auto template-matching fails on exactly the patched residue
+    (confirmed: "No template found for residue ... missing 1 C atom").
+    minimize_bonded_pdb adds the missing OXT where it's a real terminus,
+    strips it and adds the explicit ring-closing bond where cyclized, and
+    forces the correct residue template there -- same fix the medoid path
+    already relies on."""
+    with open(pdb_path) as f:
+        lines = f.readlines()
+
+    frames = []
+    current = []
+    for line in lines:
+        if line.startswith("MODEL"):
+            current = [line]
+        elif line.startswith("ENDMDL"):
+            current.append(line)
+            frames.append(current)
+            current = []
+        else:
+            current.append(line)
+    if not frames and current:  # no MODEL/ENDMDL wrapping at all -- single-frame file
+        frames = [current]
+    # else: any trailing content after the last ENDMDL (e.g. mdtraj's own
+    # trailing "END" line) is leftover in `current` and discarded here --
+    # it must NOT replace the already-correctly-split `frames` list.
+
+    n_frames = len(frames)
+    patched_frames = []
+    for i, frame_lines in enumerate(frames):
+        frame_tmp = os.path.join(work_dir, f".patch_frame_{i}.pdb")
+        patched_tmp = os.path.join(work_dir, f".patch_frame_{i}_out.pdb")
+        try:
+            with open(frame_tmp, "w") as f:
+                f.writelines(
+                    l for l in frame_lines if l.startswith(("ATOM", "HETATM", "TER"))
+                )
+                f.write("END\n")
+            patch_cyclization_peptide_only(
+                frame_tmp,
+                patched_tmp,
+                cyclization=cyclization,
+                disulfide_bonds=disulfide_bonds,
+                work_dir=work_dir,
+                out_mdl=os.path.join(work_dir, "output_data", f"modeller_traj_frame_{i}.txt"),
+            )
+            if minimize_flag:
+                minimize_bonded_pdb(
+                    Path(patched_tmp),
+                    cyclized_chains=[c[:1] for c in cyclization] if cyclization else None,
+                )
+            with open(patched_tmp) as f:
+                patched_body = [l for l in f if l.startswith(("ATOM", "HETATM", "TER"))]
+        except Exception as e:
+            logger.warning(
+                module_name="CG2ALL",
+                msg=f"Cyclization patch failed for trajectory frame {i}: {e}. Keeping unpatched frame.",
+            )
+            patched_body = [l for l in frame_lines if l.startswith(("ATOM", "HETATM", "TER"))]
+        finally:
+            for p in (frame_tmp, patched_tmp):
+                if os.path.exists(p):
+                    os.remove(p)
+        if n_frames > 1:
+            patched_frames.append([f"MODEL     {i + 1:4d}\n"] + patched_body + ["ENDMDL\n"])
+        else:
+            patched_frames.append(patched_body)
+
+    with open(pdb_path, "w") as f:
+        for frame in patched_frames:
+            f.writelines(frame)
 
 def _task_wrapper(kwargs):
     """Simple wrapper for parallel execution of convert_cg_to_all."""
@@ -67,6 +152,8 @@ def reconstruct_trajectory(
     device: str = "cpu",
     renumber_flag: bool = False,
     minimize_flag: bool = True,
+    cyclization: Optional[List[str]] = None,
+    disulfide_bonds: Optional[List[tuple]] = None,
 ) -> None:
     """
     Reconstructs an entire trajectory in one optimized DCD batch call.
@@ -165,10 +252,39 @@ def reconstruct_trajectory(
                 input_pdb_path=Path(trajectory_file),
                 output_pdb_path=Path(output_pdb),
             )
-            
+
+            # Cyclization/disulfide patch, on clean CABS (sequential) numbering --
+            # same reason renumbering is deferred below: original-PDB numbering can
+            # carry insertion codes that break the patch step's plain-integer
+            # residue lookups. One MODELLER call per frame, peptide-only, no MD
+            # annealing (see patch_cyclization_peptide_only's docstring).
+            patched = bool(cyclization or disulfide_bonds)
+            if patched:
+                logger.info(
+                    module_name="CG2ALL",
+                    msg=f"Patching cyclization/disulfide bonds frame-by-frame for: {output_pdb}",
+                )
+                _patch_cyclization_multimodel(
+                    output_pdb, cyclization, disulfide_bonds, os.path.dirname(output_pdb) or ".",
+                    minimize_flag=minimize_flag,
+                )
+
+            if minimize_flag and output_pdb and os.path.exists(output_pdb):
+                if not patched:
+                    # Patched frames are already minimized per-frame above with the
+                    # cyclization-aware minimize_bonded_pdb -- the generic
+                    # minimize_pdb_energy doesn't know about the ring-closing bond
+                    # and fails template-matching on exactly the patched residue.
+                    minimize_pdb_energy(Path(output_pdb))
+                # Matches the medoid path (convert_cg_to_all): strip the full explicit
+                # hydrogen set OpenMM's minimizer adds, back to heavy atoms only.
+                _strip_hydrogens(Path(output_pdb))
+
             # If renumbering to original PDB is requested, perform a second pass with the
             # topology template. start_all.pdb is CABS's own single-model, chain-filtered
             # snapshot -- always saved now, so use it directly rather than the raw original.
+            # Deliberately last: after the patch and after minimization, both of which
+            # need to run on clean sequential numbering.
             if renumber_flag:
                 start_all_path = Path(output_pdb).parent / "start_all.pdb"
                 if start_all_path.exists():
@@ -198,12 +314,6 @@ def reconstruct_trajectory(
                         module_name="CG2ALL",
                         msg="No start_all.pdb (no input structure); nothing to synchronize, keeping CABS numbering.",
                     )
-            
-            if minimize_flag and output_pdb and os.path.exists(output_pdb):
-                minimize_pdb_energy(Path(output_pdb))
-                # Matches the medoid path (convert_cg_to_all): strip the full explicit
-                # hydrogen set OpenMM's minimizer adds, back to heavy atoms only.
-                _strip_hydrogens(Path(output_pdb))
 
             if os.path.exists(output_dcd):
                 os.remove(output_dcd)
@@ -273,6 +383,19 @@ def reconstruct_job_outputs(job, output_folder: str) -> None:
     import glob
     mode = str(job.aa_rebuild).upper()
     minimize_flag = (getattr(job, "aa_minimize", None) is True)
+
+    # Same mapped cyclization/disulfide specs job.save_models() uses, for the
+    # trajectory-reconstruction patch step below (only the trajectory path,
+    # not cluster reconstruction -- not part of what's been tested/decided).
+    mapped_cyclization = None
+    mapped_disulfides = None
+    if getattr(job, "cyclization", None):
+        mapped_cyclization = [job.initial_complex.map_user_chain(c) for c in job.cyclization]
+    if getattr(job, "disulfide_bonds", None):
+        mapped_disulfides = [
+            (job.initial_complex.map_user_residue(b1), job.initial_complex.map_user_residue(b2))
+            for b1, b2 in job.disulfide_bonds
+        ]
 
     # 1. Parallel Cluster Reconstruction (Mode C or A)
     # Map internal CABS representation names to cg2all ones
@@ -347,4 +470,6 @@ def reconstruct_job_outputs(job, output_folder: str) -> None:
                     n_proc=getattr(job, "aa_rebuild_workers", None),
                     renumber_flag=job.renumber,
                     minimize_flag=minimize_flag,
+                    cyclization=mapped_cyclization,
+                    disulfide_bonds=mapped_disulfides,
                 )

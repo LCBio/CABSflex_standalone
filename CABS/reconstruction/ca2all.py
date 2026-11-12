@@ -167,7 +167,16 @@ def ca2all(
         )
 
         if only_cyclization:
-            mdl.md_level = refine.very_fast
+            # No MD annealing for the cyclization/disulfide patch: tested
+            # against the crystal reference on real medoids (near-native and
+            # far-off alike), refine.very_fast's ~350-iteration 1000K
+            # annealing changes backbone and side-chain coordinates
+            # substantially (side chains by up to ~14 A) with no measurable
+            # accuracy benefit either way, while costing real compute time --
+            # md_level=None skips it and still closes the bond correctly
+            # (verified: backbone/disulfide bond lengths land within ~0.02 A
+            # of ideal covalent geometry either way).
+            mdl.md_level = None
         else:
             mdl.md_level = refine.slow
         mdl.auto_align(matrix_file=prefix + ".mat")
@@ -214,3 +223,83 @@ def ca2all(
             logger.warning(_name, err)
         finally:
             os.chdir(old_location)
+
+
+def patch_cyclization_peptide_only(
+    complex_pdb: Union[str, TextIO],
+    output: str,
+    cyclization: Union[bool, List[str]] = False,
+    disulfide_bonds: Optional[List[Tuple[str, str]]] = None,
+    work_dir: str = ".",
+    out_mdl: str = os.path.join(os.getcwd(), "output_data", "modeller_output_0.txt"),
+) -> None:
+    """
+    Patch backbone-cyclization/disulfide bonds by extracting just the
+    peptide chain(s) involved, running ca2all's only_cyclization patch on
+    that smaller structure alone, then merging the patched peptide back
+    into the full complex (receptor atoms unchanged). The LINK/DISU patches
+    never touch receptor atoms, and MODELLER's build cost scales with total
+    model size, so patching the peptide alone instead of the whole complex
+    is both faster and -- per testing against crystal references on real
+    medoids -- no less accurate.
+    """
+    peptide_chains = set()
+    if cyclization:
+        for c in cyclization:
+            peptide_chains.add(c[:1])
+    if disulfide_bonds:
+        for b1, b2 in disulfide_bonds:
+            peptide_chains.add(b1.split(":")[-1][:1])
+            peptide_chains.add(b2.split(":")[-1][:1])
+    if not peptide_chains:
+        raise ValueError(
+            "patch_cyclization_peptide_only called with no cyclization/disulfide_bonds"
+        )
+
+    f = open(complex_pdb) if isinstance(complex_pdb, str) else complex_pdb
+    with closing(f) as fh:
+        all_lines = fh.readlines()
+
+    receptor_lines = []
+    peptide_lines = []
+    for line in all_lines:
+        if line.startswith(("ATOM", "HETATM")) and line[21] in peptide_chains:
+            peptide_lines.append(line)
+        elif line.startswith(("ATOM", "HETATM", "TER")):
+            receptor_lines.append(line)
+        # other record types (headers, END, ENDMDL, ...) are dropped from
+        # both halves; the merged output gets its own TER/END below.
+
+    pep_tmp = NamedTemporaryFile(
+        mode="w", prefix=".pep_only_", suffix=".pdb", dir=work_dir, delete=False
+    )
+    pep_patched_path = pep_tmp.name + "_patched.pdb"
+    try:
+        pep_tmp.writelines(peptide_lines)
+        pep_tmp.write("TER\nEND\n")
+        pep_tmp.close()
+
+        ca2all(
+            open(pep_tmp.name),
+            output=pep_patched_path,
+            iterations=1,
+            work_dir=work_dir,
+            out_mdl=out_mdl,
+            cyclization=cyclization,
+            disulfide_bonds=disulfide_bonds,
+            only_cyclization=True,
+        )
+
+        with open(pep_patched_path) as pf:
+            patched_peptide_lines = [
+                pline for pline in pf if pline.startswith(("ATOM", "HETATM", "TER"))
+            ]
+
+        with open(output, "w") as outfile:
+            outfile.writelines(receptor_lines)
+            outfile.writelines(patched_peptide_lines)
+            outfile.write("END\n")
+    finally:
+        for p in (pep_tmp.name, pep_patched_path):
+            if os.path.exists(p):
+                os.remove(p)

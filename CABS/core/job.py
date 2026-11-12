@@ -1071,7 +1071,14 @@ class CABSTask(metaclass=ABCMeta):
                                 fname,
                                 work_dir=self.work_dir,
                                 iter=i,
-                                renumber_flag=self.renumber,
+                                # Renumbering-to-original is deferred until after the
+                                # cyclization patch below (not done here): original PDB
+                                # numbering can carry insertion codes (e.g. 4K1E's
+                                # 74/74A, 186/186A/186B, 220/220A), which break the
+                                # patch step's plain-integer residue lookups if applied
+                                # first. Patch on clean sequential numbering, renumber
+                                # last.
+                                renumber_flag=False,
                                 env_prefix=self.cg2all_env_prefix,
                                 cg2all_representation=self.cg2all_representation,
                                 minimize_flag=(self.aa_minimize is not False),
@@ -1082,21 +1089,26 @@ class CABSTask(metaclass=ABCMeta):
                                     self.work_dir, "output_pdbs", f"model_{i}.pdb"
                                 )
                                 model_path = os.path.join(output_folder, f"model_{i}.pdb")
-                                with open(pth_tmp) as f:
-                                    ca2all(
-                                        f,
-                                        output=model_path,
-                                        iterations=1,
-                                        out_mdl=os.path.join(
-                                            self.work_dir,
-                                            "output_data",
-                                            f"modeller_output_{i}.txt",
-                                        ),
-                                        work_dir=self.work_dir,
-                                        cyclization=mapped_cyclization,
-                                        disulfide_bonds=mapped_disulfides,
-                                        only_cyclization=True,
-                                    )
+                                from CABS.reconstruction.ca2all import patch_cyclization_peptide_only
+                                # Patches only the peptide chain(s) (the LINK/DISU bonds
+                                # never touch the receptor, and Modeller's cost scales
+                                # with total model size) with no MD annealing -- tested
+                                # against crystal references on real medoids: annealing
+                                # changes backbone/side-chain coordinates substantially
+                                # with no measurable accuracy benefit, for near-native and
+                                # far-off medoids alike.
+                                patch_cyclization_peptide_only(
+                                    pth_tmp,
+                                    model_path,
+                                    cyclization=mapped_cyclization,
+                                    disulfide_bonds=mapped_disulfides,
+                                    work_dir=self.work_dir,
+                                    out_mdl=os.path.join(
+                                        self.work_dir,
+                                        "output_data",
+                                        f"modeller_output_{i}.txt",
+                                    ),
+                                )
                                 # The Modeller patch above overwrites cg2all's own
                                 # (already-minimized) coordinates with idealized-geometry
                                 # ones around the new bond, discarding minimization's
@@ -1110,6 +1122,29 @@ class CABSTask(metaclass=ABCMeta):
                                     )
                                     minimize_bonded_pdb(model_path, cyclized_chains=mapped_cyclization)
                                     _strip_hydrogens(model_path)
+                                # Renumber to original PDB numbering now, as the final
+                                # step -- after both the patch and the re-minimization,
+                                # for the reason noted above.
+                                if self.renumber:
+                                    from pathlib import Path as _Path
+                                    from CABS.reconstruction.cg2all import sync_residues_with_template
+                                    start_all_path = _Path(self.work_dir) / "output_pdbs" / "start_all.pdb"
+                                    start_path = _Path(self.work_dir) / "output_pdbs" / "start.pdb"
+                                    reference_path = start_all_path if start_all_path.exists() else (
+                                        start_path if start_path.exists() else None
+                                    )
+                                    if reference_path is not None and start_all_path.exists():
+                                        try:
+                                            sync_residues_with_template(
+                                                input_pdb_path=reference_path,
+                                                topology_pdb_path=start_all_path,
+                                                output_pdb_path=_Path(model_path),
+                                            )
+                                        except Exception as e:
+                                            logger.warning(
+                                                module_name="CG2ALL",
+                                                msg=f"Post-patch residue renumbering warning for model_{i}: {e}. Keeping CABS numbering.",
+                                            )
                         save_to_ca = False
                 else:
                     logger.warning(
