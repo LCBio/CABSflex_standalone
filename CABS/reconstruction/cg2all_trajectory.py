@@ -45,6 +45,8 @@ def _patch_one_frame(args):
     i, frame_lines, cyclization, disulfide_bonds, work_dir, minimize_flag = args
     frame_work_dir = os.path.join(work_dir, f".patch_work_{i}")
     os.makedirs(frame_work_dir, exist_ok=True)
+    out_mdl_dir = os.path.join(work_dir, "output_data")
+    os.makedirs(out_mdl_dir, exist_ok=True)
     frame_tmp = os.path.join(frame_work_dir, f".patch_frame_{i}.pdb")
     patched_tmp = os.path.join(frame_work_dir, f".patch_frame_{i}_out.pdb")
     error = None
@@ -61,7 +63,7 @@ def _patch_one_frame(args):
             cyclization=cyclization,
             disulfide_bonds=disulfide_bonds,
             work_dir=frame_work_dir,
-            out_mdl=os.path.join(work_dir, "output_data", f"modeller_traj_frame_{i}.txt"),
+            out_mdl=os.path.join(out_mdl_dir, f"modeller_traj_frame_{i}.txt"),
         )
         if minimize_flag:
             minimize_bonded_pdb(
