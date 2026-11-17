@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Optional, List
@@ -38,10 +39,14 @@ def _patch_one_frame(args):
     """Per-process worker: patch (+ optionally minimize) one frame.
     Runs in its own OS process, not a thread -- ca2all()'s MODELLER call does
     a process-wide os.chdir() and a global sys.stdout swap, so concurrent
-    threads would race on both."""
+    threads would race on both. Each frame gets its own work_dir subfolder
+    since MODELLER's fixed-name output files would otherwise collide across
+    concurrent frames sharing one directory."""
     i, frame_lines, cyclization, disulfide_bonds, work_dir, minimize_flag = args
-    frame_tmp = os.path.join(work_dir, f".patch_frame_{i}.pdb")
-    patched_tmp = os.path.join(work_dir, f".patch_frame_{i}_out.pdb")
+    frame_work_dir = os.path.join(work_dir, f".patch_work_{i}")
+    os.makedirs(frame_work_dir, exist_ok=True)
+    frame_tmp = os.path.join(frame_work_dir, f".patch_frame_{i}.pdb")
+    patched_tmp = os.path.join(frame_work_dir, f".patch_frame_{i}_out.pdb")
     error = None
     patched_body = None
     try:
@@ -55,7 +60,7 @@ def _patch_one_frame(args):
             patched_tmp,
             cyclization=cyclization,
             disulfide_bonds=disulfide_bonds,
-            work_dir=work_dir,
+            work_dir=frame_work_dir,
             out_mdl=os.path.join(work_dir, "output_data", f"modeller_traj_frame_{i}.txt"),
         )
         if minimize_flag:
@@ -68,9 +73,7 @@ def _patch_one_frame(args):
     except Exception as e:
         error = str(e)
     finally:
-        for p in (frame_tmp, patched_tmp):
-            if os.path.exists(p):
-                os.remove(p)
+        shutil.rmtree(frame_work_dir, ignore_errors=True)
     if patched_body is None:
         patched_body = [l for l in frame_lines if l.startswith(("ATOM", "HETATM", "TER"))]
     return i, patched_body, error
@@ -526,7 +529,7 @@ def reconstruct_job_outputs(job, output_folder: str) -> None:
                 f"peptide chain(s) {real_peptide_chains} -- corrected per-peptide.",
             )
 
-    # 1. Parallel Cluster Reconstruction (Mode C or A)
+    # 1. Parallel Cluster Reconstruction (DCD Native Path) (Mode C or A)
     # Map internal CABS representation names to cg2all ones
     # Resolve representation to cg2all-native name
     cg_model = CG2ALL_REPRESENTATIONS.get(job.cg2all_representation, "CalphaSCModel")
@@ -559,9 +562,11 @@ def reconstruct_job_outputs(job, output_folder: str) -> None:
                     n_proc=getattr(job, "aa_rebuild_workers", None),
                     renumber_flag=job.renumber,
                     minimize_flag=minimize_flag,
+                    cyclization=mapped_cyclization,
+                    disulfide_bonds=mapped_disulfides,
                 )
 
-    # 2. Optimized Trajectory Reconstruction (DCD Native Path) (Mode T or A)
+    # 2. Parallel Trajectory Reconstruction (DCD Native Path) (Mode T or A)
     if "T" in mode or "A" in mode:
         # Scan for replica files saved by job.save_models()
         replica_files = sorted(
@@ -575,7 +580,7 @@ def reconstruct_job_outputs(job, output_folder: str) -> None:
                 replica_files = [os.path.join(output_folder, "replica.pdb")]
         
         if replica_files:
-            logger.info(module_name="CG2ALL", msg=f"Launching optimized batch reconstruction for {len(replica_files)} trajectories...")
+            logger.info(module_name="CG2ALL", msg=f"Launching batch reconstruction for {len(replica_files)} trajectories...")
             for replica_file in replica_files:
                 replica_path = Path(replica_file)
                 batch_name = replica_path.stem
