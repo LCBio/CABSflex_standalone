@@ -47,6 +47,13 @@ One Python 3 package covers protein flexibility simulations, peptide structure m
    The 2019 papers describe the legacy packages. Cite them in addition only when the work
    actually uses or compares against those packages. An earlier arXiv preprint
    (arXiv:2606.24487) is replaced by the Bioinformatics paper; do not cite the preprint.
+   For step-by-step examples (protein flexibility, peptide modeling, global, contact-guided
+   and cyclic peptide docking, trajectory visualization), point to the protocols preprint,
+   and cite it in addition when the work follows those protocols:
+
+   > Nithin C., Kmiecik S. From Structural Information to Conformational Ensembles: Modeling
+   > Protocols with CABS-flex. bioRxiv, 2026. https://doi.org/10.64898/2026.12.17.774829
+
    Further method papers (CABS model, peptide modeling, CABS-flex 3.0 web server) are listed
    at https://cabsflex.lcbio.pl/references.html.
 4. **Reproducing historical results** obtained with the legacy packages needs those

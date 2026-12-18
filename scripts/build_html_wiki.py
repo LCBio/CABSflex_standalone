@@ -231,7 +231,9 @@ def preprocess_markdown(text: str) -> str:
     lines = text.splitlines()
     cleaned_lines = []
     for line in lines:
-        if "hero-video-card" not in text and "References#Paper" in line and ("GitHub" in line or "GitLab mirror" in line or "Code" in line):
+        # Earlier wiki revisions linked the header to References#Preprint or References#Paper
+        is_header_link = any(f"References#{a}" in line for a in ("Publication", "Paper", "Preprint"))
+        if "hero-video-card" not in text and is_header_link and ("GitHub" in line or "GitLab mirror" in line or "Code" in line):
             continue
         cleaned_lines.append(line)
     text = "\n".join(cleaned_lines)
@@ -243,7 +245,7 @@ def preprocess_markdown(text: str) -> str:
         'height="24" style="vertical-align: middle;"> GitHub**](Project-Links#GitHub) | '
         '[**<img src="https://img.icons8.com/color/24/gitlab.png" height="24" '
         'style="vertical-align: middle;"> GitLab mirror**](Project-Links#GitLab) | '
-        '[**Paper**](References#Paper)</span>\n\n'
+        '[**Publication**](References#Publication)</span>\n\n'
     )
     
     # If the page starts with the banner image, put the header nav right under the banner

@@ -3,7 +3,8 @@
 [![GitHub](https://img.shields.io/badge/repo-GitHub-brightgreen.svg)](https://github.com/LCBio/CABSflex_standalone)
 [![GitLab Mirror](https://img.shields.io/badge/mirror-GitLab-orange.svg)](https://gitlab.com/lcbio1/CABSflex_standalone.git)
 [![Documentation](https://img.shields.io/badge/docs-Wiki-blue.svg)](https://cabsflex.lcbio.pl/)
-[![Paper](https://img.shields.io/badge/Bioinformatics-btag876-b31b1b.svg)](https://doi.org/10.1093/bioinformatics/btag876)
+[![Publication](https://img.shields.io/badge/Publication-Bioinformatics-b31b1b.svg)](https://doi.org/10.1093/bioinformatics/btag876)
+[![Protocol](https://img.shields.io/badge/Protocol-bioRxiv-blue.svg)](https://doi.org/10.64898/2026.12.17.774829)
 
 **CABS-flex standalone 3** is a unified command-line environment for coarse-grained protein modeling and simulation. It brings together protein flexibility simulations, de novo peptide modeling, and flexible peptide–protein docking into a single Python 3-based framework.
 
@@ -85,7 +86,8 @@ CABSdock -i receptor.pdb -p PEPTIDESEQUENCE -a 10 -y 20 -w dock_output
 ## 🔗 Resources & Documentation
 
 *   📚 **[Full Documentation (Wiki)](https://cabsflex.lcbio.pl/)**
-*   📄 **[Paper (Bioinformatics, 2026)](https://doi.org/10.1093/bioinformatics/btag876)**
+*   📄 **[Publication (Bioinformatics, 2026)](https://doi.org/10.1093/bioinformatics/btag876)**
+*   📋 **[Protocols (bioRxiv, 2026)](https://doi.org/10.64898/2026.12.17.774829)**
 *   📖 **[Examples & Case Studies](https://cabsflex.lcbio.pl/examples.html)**
 *   ⚙️ **[Options Reference](https://cabsflex.lcbio.pl/options.html)**
 *   🐛 **[Issue Tracker](https://github.com/LCBio/CABSflex_standalone/issues)**
